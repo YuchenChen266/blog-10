@@ -1,0 +1,513 @@
+---
+title: "Who Earns More Than $50K? A Complete Machine-Learning Workflow on 1994 Census
+  Data"
+author: "Yuchen Chen"
+date: "2026-12-08"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8.5, fig.height = 5)
+root <- if (dir.exists("../code") && !dir.exists("code")) ".." else "."
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(randomForest)
+  library(gbm)
+  library(plotly)
+})
+dir.create(file.path(root, "results"), showWarnings = FALSE)
+pal <- c("Logistic regression" = "#4C72B0",
+         "Random forest" = "#DD8452",
+         "Gradient boosting" = "#55A868")
+pretty_vars <- c(age = "Age", workclass = "Work class",
+                 education_num = "Education (years)",
+                 marital_status = "Marital status", occupation = "Occupation",
+                 relationship = "Relationship", race = "Race", sex = "Sex",
+                 capital_gain = "Capital gains", capital_loss = "Capital losses",
+                 hours_per_week = "Weekly hours", native_country = "Native country")
+```
+
+## Question and Motivation
+Who earns above 50,000 dollars per year? One rule that can answer this before hand is useful for targeting allocations of the limited attention. But more importantly is the statistical questions: how much better is the flexible model better than simple, what use it, and is the gain worthy the loss of the interpret ability? This post based on UCI Adult census data to compare two algorithms with a no skill benchmark and logistic regression, tuning only inside the training data and then opening it the winner.
+
+## The Data
+The data are the Adult extract of the 1994 US Census from the UCI Machine Learning Repository (https://archive.ics.uci.edu/dataset/2/adult; Kohavi, 1996); the target is whether annual income exceeds $50,000. The chunk below rebuilds the analysis file from the archive or reads the snapshot in data/.
+
+```{r data, cache=TRUE}
+adult_url <- "https://archive.ics.uci.edu/static/public/2/adult.zip"
+adult_csv <- file.path(root, "data", "adult.csv")
+
+if (!file.exists(adult_csv)) {
+  zip <- tempfile(fileext = ".zip")
+  download.file(adult_url, zip, quiet = TRUE)
+  raw_dir <- tempfile()
+  dir.create(raw_dir)
+  unzip(zip, exdir = raw_dir)
+
+  cols <- c("age", "workclass", "fnlwgt", "education", "education_num",
+            "marital_status", "occupation", "relationship", "race", "sex",
+            "capital_gain", "capital_loss", "hours_per_week",
+            "native_country", "income")
+  read_adult <- function(path, skip = 0) {
+    d <- read.csv(path, header = FALSE, skip = skip, strip.white = TRUE,
+                  na.strings = c("?", ""), stringsAsFactors = FALSE)
+    names(d) <- cols
+    d
+  }
+
+  adult <- bind_rows(read_adult(file.path(raw_dir, "adult.data")),
+                     read_adult(file.path(raw_dir, "adult.test"), skip = 1)) |>
+    mutate(income = as.integer(grepl(">50K", income)),
+           across(c(workclass, occupation, native_country),
+                  ~ ifelse(is.na(.x), "Unknown", .x))) |>
+    select(-fnlwgt, -education) |>
+    distinct()
+
+  dir.create(file.path(root, "data"), showWarnings = FALSE)
+  write.csv(adult, adult_csv, row.names = FALSE)
+}
+
+adult <- read.csv(adult_csv, stringsAsFactors = TRUE) |>
+  mutate(income = factor(income, levels = c(0, 1), labels = c("no", "yes")),
+         income_num = as.integer(income == "yes"))
+
+for (v in c("workclass", "occupation", "native_country")) {
+  labels <- as.character(adult[[v]])
+  tab <- table(labels)
+  keep <- names(tab)[tab >= 100]
+  adult[[v]] <- factor(ifelse(labels %in% keep, labels, "Other"))
+}
+
+x_vars <- setdiff(names(adult), c("income", "income_num"))
+```
+
+## Setting Up the Comparison
+The workflow have three parts that are easily to blur: tuning, model selection and final evaluation. First split the dataset, and the test set is used at the last evaluation stage.
+
+```{r split-and-folds}
+set.seed(2026)
+test_idx <- unlist(lapply(split(seq_len(nrow(adult)), adult$income), function(i)
+  sample(i, size = round(0.30 * length(i)))))
+train <- adult[-test_idx, ]
+test  <- adult[test_idx, ]
+
+k_folds <- 5
+set.seed(11)
+fold_id <- integer(nrow(train))
+for (lev in levels(train$income)) {
+  i <- which(train$income == lev)
+  fold_id[i] <- sample(rep(seq_len(k_folds), length.out = length(i)))
+}
+```
+
+The design choices is just like the following：
+The benchmarks model is the majority class guessing with accuracy 75.4% and AUC 0.5 as the no-skill benchmark, logistic regression as the interpretable alternative.
+The algorithms uses forest with 300 trees, node size 10 and gradient boosting gbm with shrinkage 0.05, bag fraction 0.5.
+For tuning-fold cross-validation inside the training data: mtry over {3, 6}, depth {2, 3} against {150, 300} trees.
+For measure, we have AUC and log-loss, Brier score, and accuracy, sensitivity and specificity at an F1-optimal threshold from cross-validation.
+For class balance, we do not resample and ensure probabilities stay calibrated and the threshold does the work.
+
+The helper function below helps realize three goal: calculation each performance measures, fit and predict each model with one interface, tuning the cross validation loop, ensure every mod,e use the same folds.
+
+```{r helpers}
+auc_roc <- function(y, p) {
+  r <- rank(p, ties.method = "average")
+  n1 <- sum(y == 1)
+  n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+log_loss <- function(y, p) {
+  p <- pmin(pmax(p, 1e-6), 1 - 1e-6)
+  -mean(y * log(p) + (1 - y) * log(1 - p))
+}
+brier <- function(y, p) mean((y - p)^2)
+
+fit_model <- function(cfg, dat, seed = 2026) {
+  set.seed(seed)
+  switch(cfg$model,
+    logit = glm(income ~ ., data = dat[, c(x_vars, "income")], family = binomial),
+    rf = randomForest(income ~ ., data = dat[, c(x_vars, "income")],
+                      ntree = 300, mtry = cfg$mtry, nodesize = 10),
+    gbm = gbm(reformulate(x_vars, "income_num"), data = dat,
+              distribution = "bernoulli", n.trees = cfg$trees,
+              interaction.depth = cfg$depth, shrinkage = 0.05,
+              bag.fraction = 0.5, n.minobsinnode = 20, verbose = FALSE)
+  )
+}
+
+pred_model <- function(fit, cfg, newdata) {
+  switch(cfg$model,
+    logit = as.numeric(predict(fit, newdata = newdata, type = "response")),
+    rf = as.numeric(predict(fit, newdata = newdata, type = "prob")[, "yes"]),
+    gbm = as.numeric(predict(fit, newdata = newdata, n.trees = cfg$trees,
+                             type = "response"))
+  )
+}
+```
+
+```{r tuning, cache=TRUE, results='hide'}
+configs <- bind_rows(
+  tibble(model = "logit", label = "Logistic regression",
+         mtry = NA, depth = NA, trees = NA),
+  tibble(model = "rf", label = "Random forest",
+         mtry = c(3, 6), depth = NA, trees = 300),
+  expand.grid(depth = c(2, 3), trees = c(150, 300)) |>
+    mutate(model = "gbm", label = "Gradient boosting", mtry = NA_real_) |>
+    select(model, label, mtry, depth, trees)
+)
+configs$id <- seq_len(nrow(configs))
+
+cv_rows <- list()
+oof_store <- list()
+
+for (i in seq_len(nrow(configs))) {
+  cfg <- configs[i, ]
+  oof <- rep(NA_real_, nrow(train))
+  for (f in seq_len(k_folds)) {
+    tr <- train[fold_id != f, ]
+    va <- train[fold_id == f, ]
+    fit <- fit_model(cfg, tr)
+    oof[fold_id == f] <- pred_model(fit, cfg, va)
+  }
+  cv_rows[[i]] <- data.frame(
+    model = cfg$model,
+    label = cfg$label,
+    hyper = ifelse(cfg$model == "rf", paste0("mtry = ", cfg$mtry),
+            ifelse(cfg$model == "gbm",
+                   paste0("depth = ", cfg$depth, ", trees = ", cfg$trees), "none")),
+    auc = auc_roc(train$income_num, oof),
+    logloss = log_loss(train$income_num, oof),
+    brier = brier(train$income_num, oof)
+  )
+  oof_store[[i]] <- oof
+}
+cv <- bind_rows(cv_rows)
+```
+
+Table 1 shows the tuning grid. Every candidate is scored in the same folds to ensure the comparison is fair. Every kind of model choose the best setting for the latter testing.
+
+```{r cv-table}
+cv |>
+  mutate(model = recode(model, logit = "Logistic regression",
+                        rf = "Random forest", gbm = "Gradient boosting")) |>
+  select(Model = model, Hyperparameters = hyper, `CV AUC` = auc,
+         `CV log-loss` = logloss, `CV Brier` = brier) |>
+  knitr::kable(digits = 3, caption = "Table 1. Five-fold cross-validated performance inside the training set.")
+```
+
+```{r final-fit}
+best_cfg <- cv |>
+  mutate(id = configs$id) |>
+  group_by(model) |>
+  slice_max(auc, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  left_join(configs |> select(id, mtry, depth, trees), by = "id")
+
+final_fit <- list()
+test_pred <- list()
+for (j in seq_len(nrow(best_cfg))) {
+  cfg <- configs[configs$id == best_cfg$id[j], ]
+  final_fit[[cfg$model]] <- fit_model(cfg, train)
+  test_pred[[cfg$model]] <- pred_model(final_fit[[cfg$model]], cfg, test)
+}
+
+pick_threshold <- function(y, p) {
+  thrs <- seq(0.02, 0.8, by = 0.005)
+  f1 <- sapply(thrs, function(t) {
+    pred <- as.integer(p >= t)
+    tp <- sum(pred == 1 & y == 1)
+    fp <- sum(pred == 1 & y == 0)
+    fn <- sum(pred == 0 & y == 1)
+    2 * tp / (2 * tp + fp + fn)
+  })
+  thrs[which.max(f1)]
+}
+
+test_y <- test$income_num
+metric_rows <- list()
+for (m in names(test_pred)) {
+  oof <- oof_store[[best_cfg$id[best_cfg$model == m]]]
+  thr <- pick_threshold(train$income_num, oof)
+  p <- test_pred[[m]]
+  pred <- as.integer(p >= thr)
+  tp <- sum(pred == 1 & test_y == 1)
+  fp <- sum(pred == 1 & test_y == 0)
+  tn <- sum(pred == 0 & test_y == 0)
+  fn <- sum(pred == 0 & test_y == 1)
+  metric_rows[[m]] <- data.frame(
+    model = m, threshold = thr, auc = auc_roc(test_y, p),
+    logloss = log_loss(test_y, p), brier = brier(test_y, p),
+    accuracy = (tp + tn) / length(test_y),
+    sensitivity = tp / (tp + fn), specificity = tn / (tn + fp),
+    precision = tp / (tp + fp), f1 = 2 * tp / (2 * tp + fp + fn)
+  )
+}
+test_metrics <- bind_rows(metric_rows)
+
+write.csv(cv, file.path(root, "results", "cv_results.csv"), row.names = FALSE)
+write.csv(test_metrics, file.path(root, "results", "test_metrics.csv"),
+          row.names = FALSE)
+```
+
+```{r metrics-table}
+test_metrics |>
+  mutate(model = recode(model, logit = "Logistic regression",
+                        rf = "Random forest", gbm = "Gradient boosting")) |>
+  select(Model = model, AUC = auc, `Log-loss` = logloss, Brier = brier,
+         Accuracy = accuracy, Sensitivity = sensitivity,
+         Specificity = specificity, `F1` = f1) |>
+  knitr::kable(digits = 3, caption = "Table 2. Held-out test performance at the F1-optimal threshold chosen by cross-validation.")
+```
+
+## Result
+On the test set, the no skill rule is 75.4% accurate and the AUC is 0.5. AUC of logistics regression reaches 0.903, random forest is 0.909, boosting 0.920. The cross validation ranking is the same as table 1, show the result is not lucky split.
+
+```{r roc-figure}
+roc_points <- function(y, p) {
+  o <- order(p, decreasing = TRUE)
+  y <- y[o]
+  data.frame(fpr = c(0, cumsum(1 - y) / sum(1 - y)),
+             tpr = c(0, cumsum(y) / sum(y)))
+}
+
+labels_lookup <- c(logit = "Logistic regression", rf = "Random forest",
+                   gbm = "Gradient boosting")
+roc_df <- bind_rows(lapply(names(test_pred), function(m)
+  cbind(model = labels_lookup[[m]], roc_points(test_y, test_pred[[m]]))))
+roc_df$model <- factor(roc_df$model, levels = labels_lookup)
+
+auc_lab <- test_metrics |>
+  mutate(model = labels_lookup[model],
+         label = sprintf("%s (AUC = %.3f)", model, auc))
+
+p_roc <- ggplot(roc_df, aes(x = fpr, y = tpr, colour = model)) +
+  geom_abline(linetype = "dotted", colour = "grey50") +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = pal, labels = setNames(auc_lab$label, auc_lab$model), name = NULL) +
+  coord_equal() +
+  labs(title = "ROC curves on the held-out test set",
+       subtitle = "Dotted line = no-skill benchmark (AUC 0.5)",
+       x = "False positive rate", y = "True positive rate") +
+  theme_bw() +
+  theme(legend.position = c(0.98, 0.02), legend.justification = c(1, 0),
+        legend.background = element_rect(fill = "white", colour = "grey80"))
+ggsave(file.path(root, "results", "roc_curves.png"), p_roc,
+       width = 8.5, height = 5, dpi = 150)
+p_roc
+```
+
+The curves of each models are close, and that is the finding: most of the signal is linear. At F1 optimal cutoff, 69% of boosting’s flags are correct and it correctly identified 89.5% of people below line, against 62% and 89.5% for the logistics regression, which relies on more false alarms for recall.
+
+```{r calibration}
+cal_df <- bind_rows(lapply(names(test_pred), function(m) {
+  d <- data.frame(p = test_pred[[m]], y = test_y)
+  d$bin <- cut(d$p, breaks = unique(quantile(d$p, probs = seq(0, 1, 0.1))),
+               include.lowest = TRUE, labels = FALSE)
+  d |>
+    group_by(bin) |>
+    summarise(pred = mean(p), obs = mean(y), .groups = "drop") |>
+    mutate(model = labels_lookup[[m]])
+}))
+
+p_cal <- ggplot(cal_df, aes(x = pred, y = obs, colour = model)) +
+  geom_abline(linetype = "dotted", colour = "grey50") +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.2) +
+  scale_colour_manual(values = pal, name = NULL) +
+  coord_equal(xlim = c(0, 0.8), ylim = c(0, 0.8)) +
+  labs(title = "Calibration on the test set (decile bins)",
+       subtitle = "Points on the dotted line mean predicted probabilities match observed frequencies",
+       x = "Mean predicted probability", y = "Observed share above $50K") +
+  theme_bw() +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1),
+        legend.background = element_rect(fill = "white", colour = "grey80"))
+ggsave(file.path(root, "results", "calibration.png"), p_cal,
+       width = 8.5, height = 5, dpi = 150)
+p_cal
+```
+
+The calibration is also important since the targeting rule uses probability not only ranking. Boosting and logistic regression sit almost on 45-degree line. The random forest is deviate, it is the S shaped bias of bagged trees, so its output probability cannot take at face value.
+
+The interactive figure below can move the cutoff and observe the trade off on the test set.
+
+```{r threshold-explorer, fig.height=5.5, out.width="100%"}
+best_model <- "gbm"
+thr_grid <- seq(0.02, 0.8, by = 0.002)
+p_best <- test_pred[[best_model]]
+thr_tab <- bind_rows(lapply(thr_grid, function(t) {
+  pred <- as.integer(p_best >= t)
+  tp <- sum(pred == 1 & test_y == 1)
+  fp <- sum(pred == 1 & test_y == 0)
+  tn <- sum(pred == 0 & test_y == 0)
+  fn <- sum(pred == 0 & test_y == 1)
+  data.frame(threshold = t, sensitivity = tp / (tp + fn),
+             specificity = tn / (tn + fp), precision = tp / (tp + fp),
+             f1 = 2 * tp / (2 * tp + fp + fn),
+             accuracy = (tp + tn) / length(test_y))
+}))
+
+chosen <- test_metrics$threshold[test_metrics$model == best_model]
+long <- thr_tab |>
+  tidyr::pivot_longer(-threshold, names_to = "measure", values_to = "value") |>
+  mutate(measure = factor(measure, levels = c("sensitivity", "specificity",
+                                              "precision", "f1", "accuracy")))
+
+fig_thr <- plot_ly(long, x = ~threshold, y = ~value, color = ~measure,
+                   colors = c("#C44E52", "#4C72B0", "#8172B3", "#55A868", "grey40"),
+                   type = "scatter", mode = "lines",
+                   line = list(width = 3),
+                   hoverinfo = "text",
+                   text = ~paste0(measure, ": ", round(value, 3),
+                                  "<br>threshold: ", round(threshold, 3))) |>
+  layout(title = "How the decision threshold trades off errors (gradient boosting, test set)",
+         xaxis = list(title = "Probability threshold"),
+         yaxis = list(title = "Metric value", range = c(0, 1)),
+         shapes = list(list(type = "line", x0 = chosen, x1 = chosen, y0 = 0, y1 = 1,
+                            line = list(color = "black", dash = "dash"))),
+         annotations = list(list(x = chosen + 0.005, y = 0.02, yanchor = "bottom",
+                                 text = paste0("chosen by CV: ", round(chosen, 3)),
+                                 showarrow = FALSE, xanchor = "left")),
+         legend = list(orientation = "h", y = -0.2),
+         margin = list(t = 80, r = 20, b = 90, l = 60))
+htmlwidgets::saveWidget(
+  fig_thr, file.path(root, "results", "threshold_explorer.html"),
+  selfcontained = rmarkdown::pandoc_available()
+)
+fig_thr |> config(displayModeBar = FALSE)
+```
+
+## What the Models Learned
+Accuracy only show which models perform better, interpret says why. Permutation importance, which shuffle one predictor, measure the rise in test log loss, is nothing to do with the kind of model, so the forest and boosting model can be compared directly.
+
+```{r importance}
+perm_imp <- function(fit, cfg, dat, y, n_rep = 3, seed = 7) {
+  base <- log_loss(y, pred_model(fit, cfg, dat))
+  set.seed(seed)
+  bind_rows(lapply(x_vars, function(v) {
+    vals <- dat[[v]]
+    deltas <- replicate(n_rep, {
+      d <- dat
+      d[[v]] <- sample(vals, length(vals), replace = FALSE)
+      log_loss(y, pred_model(fit, cfg, d)) - base
+    })
+    data.frame(variable = v, delta = mean(deltas))
+  }))
+}
+
+imp <- bind_rows(lapply(c("rf", "gbm"), function(m) {
+  cfg <- configs[configs$id == best_cfg$id[best_cfg$model == m], ]
+  cbind(model = labels_lookup[[m]], perm_imp(final_fit[[m]], cfg, test, test_y))
+}))
+
+imp_top <- imp |>
+  group_by(variable) |>
+  mutate(avg = mean(delta)) |>
+  ungroup() |>
+  filter(variable %in% (imp |> group_by(variable) |>
+                          summarise(avg = mean(delta)) |>
+                          slice_max(avg, n = 8) |> pull(variable))) |>
+  mutate(label = pretty_vars[variable])
+
+p_imp <- ggplot(imp_top, aes(x = delta, y = reorder(label, avg), fill = model)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  scale_fill_manual(values = pal[c("Random forest", "Gradient boosting")],
+                    name = NULL) +
+  labs(title = "Permutation importance on the test set",
+       subtitle = "Increase in log-loss when a predictor is shuffled (higher = more important)",
+       x = "Increase in log-loss", y = NULL) +
+  theme_bw() +
+  theme(legend.position = "top")
+ggsave(file.path(root, "results", "importance.png"), p_imp,
+       width = 8.5, height = 5, dpi = 150)
+p_imp
+```
+
+Two models have the same variables on the top: capital gains, relationship, education years, capital losses, occupation, weekly hours, martial status. They differ in weight not in ranking. Partial dependence curve show that shale of what we have learned.
+
+```{r pdp, fig.height=4.2}
+top_vars <- imp |>
+  filter(variable %in% setdiff(x_vars, c("income", "income_num"))) |>
+  filter(variable %in% names(adult)[sapply(adult, is.numeric)]) |>
+  group_by(variable) |>
+  summarise(delta = mean(delta), .groups = "drop") |>
+  slice_max(delta, n = 3) |>
+  pull(variable)
+
+set.seed(3)
+pdp_idx <- sample(nrow(train), 5000)
+
+pdp_df <- bind_rows(lapply(c("rf", "gbm"), function(m) {
+  cfg <- configs[configs$id == best_cfg$id[best_cfg$model == m], ]
+  bind_rows(lapply(top_vars, function(v) {
+    grid <- unique(quantile(train[[v]], probs = seq(0.02, 0.98, length.out = 21)))
+    if (length(grid) > 12) grid <- unique(round(grid[seq(2, length(grid) - 1,
+                                                         length.out = 12)]))
+    d <- train[pdp_idx, ]
+    yhat <- sapply(grid, function(val) { d[[v]] <- val
+                                         mean(pred_model(final_fit[[m]], cfg, d)) })
+    data.frame(model = labels_lookup[[m]], variable = v, value = grid, yhat = yhat)
+  }))
+}))
+pdp_df$label <- factor(pretty_vars[pdp_df$variable], levels = pretty_vars[top_vars])
+
+p_pdp <- ggplot(pdp_df, aes(x = value, y = yhat, colour = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.6) +
+  facet_wrap(~ label, scales = "free_x") +
+  scale_colour_manual(values = pal[c("Random forest", "Gradient boosting")],
+                      name = NULL) +
+  labs(title = "Partial dependence: what each model does with the three most important numeric predictors",
+       subtitle = "Average predicted probability of earning more than $50K, computed on a 5,000-row training subsample",
+       x = "Predictor value", y = "Predicted probability") +
+  theme_bw() +
+  theme(legend.position = "top")
+ggsave(file.path(root, "results", "pdp.png"), p_pdp,
+       width = 8.5, height = 4.2, dpi = 150)
+p_pdp
+```
+
+Capital gains have almost no influence below about 4,000 dollars and rises steeply. The data are a mass of 0 with some tail of large gains, the curve appears a kink that a linear model needs an indicator to capture the feature. Education years are flat at the bottom and climb steadily thereafter, reach the peak at 45-50 and flattens. Two models trace almost identical curves, which is why their test scores are close.
+
+Logistic regress compresses the same information into odds ratios. The direction is the same, but constant slope cannot bend at 4,00 dollars of capital gains or the flatten trend after 50.
+
+```{r logit-table}
+coefs <- summary(final_fit$logit)$coefficients
+coef_df <- data.frame(term = rownames(coefs), estimate = coefs[, 1],
+                      p_value = coefs[, 4], row.names = NULL)
+
+show_terms <- c(
+  "education_num" = "Education (per year)",
+  "age" = "Age (per year)",
+  "hours_per_week" = "Weekly hours (per hour)",
+  "capital_gain" = "Capital gains (per $1,000)",
+  "marital_statusMarried-civ-spouse" = "Married, civilian spouse",
+  "sexMale" = "Male"
+)
+
+tab3 <- coef_df |>
+  filter(term %in% names(show_terms)) |>
+  mutate(`Odds ratio` = ifelse(term == "capital_gain", exp(estimate * 1000),
+                               exp(estimate)),
+         Term = factor(unname(show_terms[term]),
+                       levels = unname(show_terms))) |>
+  mutate(`p-value` = ifelse(p_value < 0.001, "<0.001",
+                            formatC(p_value, format = "f", digits = 3))) |>
+  arrange(Term) |>
+  select(Term, `Odds ratio`, `p-value`)
+
+knitr::kable(tab3, digits = 3, row.names = FALSE,
+             caption = "Table 3. Selected logistic-regression coefficients as odds ratios, with capital gains scaled per $1,000.")
+```
+
+## Which Model, and Why?
+I would choose gradient boosting. It has the highest AUC from cross validation and test data. The number is 0.920 compared with 0.909 and 0.903. It also has the lowest log loss. It works better because it can learn patterns that linear models cannot. Random forest is right behind it and easier to tune. Logistic regression is the best pick if we want to understand coefficients. Its AUC is only 1.7 lower. I should not just use the best test result as my conclusion. We only use the test set once. Table 1 already shows the same pattern.
+
+## Takeaway
+A complete machine learning workflow is most important for discipline: first firm the split before looking at anything, tune is only for training folds, keeps no skill benchmark so the 85% accuracy is judged against the 75% get from guessing, and report a threshold free measure with a threshold-based one. In this case, flexible model rises at about two AUC points against logistic regression, and the interpretation explains why: the gain comes from a few nonlinear shapes, above all the capital-gains kink.
+
+```{r session, include=FALSE}
+writeLines(capture.output(sessionInfo()), file.path(root, "results", "session_info.txt"))
+```
